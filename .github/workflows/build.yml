@@ -1,0 +1,88 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    env:
+      APP_NAME: NotesClone
+      WIDGET_NAME: NotesWidget
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen and ldid
+        run: |
+          brew update
+          brew install xcodegen ldid
+          xcodebuild -version
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build (no code signing)
+        run: |
+          mkdir -p build
+          xcodebuild \
+            -project "$APP_NAME.xcodeproj" \
+            -scheme "$APP_NAME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build > build/xcodebuild.log 2>&1 || true
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" build/xcodebuild.log || true
+          grep -q "BUILD SUCCEEDED" build/xcodebuild.log
+          test -d "build/DerivedData/Build/Products/Release-iphoneos/$APP_NAME.app"
+
+      - name: Embed entitlements (fake-sign with ldid)
+        run: |
+          APP="build/DerivedData/Build/Products/Release-iphoneos/$APP_NAME.app"
+          APPEX="$APP/PlugIns/$WIDGET_NAME.appex"
+          # Sideloadly re-signe l'app, mais il lit les entitlements déjà présents dans les binaires :
+          # on les injecte ici pour conserver l'App Group et l'extension.
+          ldid -S"Widget/$WIDGET_NAME.entitlements" "$APPEX/$WIDGET_NAME"
+          ldid -S"App/$APP_NAME.entitlements" "$APP/$APP_NAME"
+          ldid -e "$APP/$APP_NAME"
+
+      - name: Package .ipa
+        run: |
+          APP="build/DerivedData/Build/Products/Release-iphoneos/$APP_NAME.app"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          cd build/ipa
+          zip -qry "../$APP_NAME.ipa" Payload
+          cd ..
+          ls -lh "$APP_NAME.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotesClone-unsigned-ipa
+          path: build/NotesClone.ipa
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
